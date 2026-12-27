@@ -54,6 +54,7 @@ private struct ConformanceFixture: Decodable {
 
 private enum MockRefreshBehavior {
     case ok
+    case rotatesButLeaseUnverifiable
     case unsignedForbidden
     case wrongNonceForbidden
     case signedForbidden
@@ -66,6 +67,7 @@ private final class MockTransport: LeaseTransport, @unchecked Sendable {
     var behavior: MockRefreshBehavior = .ok
     var enrollEvicted: [String] = []
     var seatOverLimit: Bool = false
+    var lastRefreshCredential: String?
 
     init(signingKey: Curve25519.Signing.PrivateKey) {
         self.signingKey = signingKey
@@ -113,7 +115,20 @@ private final class MockTransport: LeaseTransport, @unchecked Sendable {
         deviceRef: String,
         nonce: String
     ) async throws -> LeaseResponse {
+        lastRefreshCredential = refreshCredential
         switch behavior {
+        case .rotatesButLeaseUnverifiable:
+            return LeaseResponse(
+                schema: 1,
+                lease: try mintLease(
+                    device: "another-device-entirely",
+                    iat: serverNow + 90_000,
+                    refreshAfter: serverNow + 176_400,
+                    exp: serverNow + 2_682_000
+                ),
+                refreshCredential: String(repeating: "D", count: 43),
+                evictedDevices: []
+            )
         case .ok:
             return LeaseResponse(
                 schema: 1,
@@ -413,6 +428,38 @@ final class AppSeatsTests: XCTestCase {
 
         let offlineRevoked = await client.status(now: transport.serverNow + 90_200, refreshOutcome: .retryableFailure)
         XCTAssertEqual(offlineRevoked.state, .revoked)
+    }
+
+    func testRefreshKeepsRotatedCredentialWhenNewLeaseFailsVerification() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let transport = MockTransport(signingKey: key)
+        let config = LicenseClientConfig(
+            issuer: "https://licenses.example.test",
+            audience: "matchline",
+            productNamespace: "matchline",
+            trustedKeys: [TrustedKey(kid: transport.kid, publicKey: key.publicKey.rawRepresentation)],
+            knownEntitlements: ["pro"]
+        )
+        let client = try LeaseClient(
+            config: config,
+            store: InMemorySecretStore(),
+            transport: transport,
+            deviceRefOverride: Self.deviceA
+        )
+        _ = try await client.enroll(licenseKey: "MATCH-1234", deviceLabel: "MacBook", now: transport.serverNow)
+
+        transport.behavior = .rotatesButLeaseUnverifiable
+        do {
+            _ = try await client.refresh(now: transport.serverNow + 90_000)
+            XCTFail("expected a verification error")
+        } catch LeaseClientError.verification {}
+
+        let stillLicensed = await client.status(now: transport.serverNow + 90_000, refreshOutcome: .retryableFailure)
+        XCTAssertNotEqual(stillLicensed.state, .revoked)
+
+        transport.behavior = .ok
+        _ = try await client.refresh(now: transport.serverNow + 90_000)
+        XCTAssertEqual(transport.lastRefreshCredential, String(repeating: "D", count: 43))
     }
 
     func testMigrationAssistantWrongDeviceTransfersAndSeatWarningsAndWatermark() async throws {

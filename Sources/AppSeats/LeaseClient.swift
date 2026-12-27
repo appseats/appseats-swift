@@ -918,7 +918,17 @@ public actor LeaseClient {
                 deviceRef: deviceRef,
                 nonce: nonce
             )
-            return try persistResponse(response, now: now, keepPendingTrial: state.pendingTrialAttempt != nil)
+            var unverified = state
+            unverified.session = StoredSession(
+                compactLease: session.compactLease,
+                refreshCredential: response.refreshCredential
+            )
+            return try persistResponse(
+                response,
+                now: now,
+                keepPendingTrial: state.pendingTrialAttempt != nil,
+                stateIfUnverified: unverified
+            )
         } catch let error as TransportError {
             if let token = error.revocationToken,
                (error.kind == .licenseNotEligible || error.kind == .unauthorized),
@@ -961,7 +971,18 @@ public actor LeaseClient {
         } catch let error as TransportError {
             throw LeaseClientError.transport(error)
         }
-        return try persistResponse(response, now: now, keepPendingTrial: state.pendingTrialAttempt != nil)
+        var unverified = state
+        unverified.deviceRef = deviceRef
+        unverified.session = StoredSession(
+            compactLease: response.lease,
+            refreshCredential: response.refreshCredential
+        )
+        return try persistResponse(
+            response,
+            now: now,
+            keepPendingTrial: state.pendingTrialAttempt != nil,
+            stateIfUnverified: unverified
+        )
     }
 
     public func syncOnLaunch(
@@ -1314,15 +1335,21 @@ public actor LeaseClient {
         return try await enroll(licenseKey: licenseKey, deviceLabel: deviceLabel, now: now)
     }
 
+    /// `stateIfUnverified` is saved when the server already rotated the refresh credential but
+    /// the new lease fails local checks (a skewed clock, say), so the device keeps a working credential.
     private func persistResponse(
         _ response: LeaseResponse,
         now: Int64,
-        keepPendingTrial: Bool
+        keepPendingTrial: Bool,
+        stateIfUnverified: StoredState? = nil
     ) throws -> LicenseSnapshot {
         let verified: VerifiedLease
         do {
             verified = try verifier.verify(response.lease, now: now)
         } catch let error as LeaseVerificationError {
+            if let stateIfUnverified {
+                try writeStoredState(stateIfUnverified)
+            }
             throw LeaseClientError.verification(error)
         }
 

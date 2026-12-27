@@ -70,6 +70,7 @@ private struct ConformanceFixture: Decodable {
 
 private enum MockRefreshBehavior {
     case ok
+    case rotatesButLeaseUnverifiable
     case unsignedForbidden
     case wrongNonceForbidden
     case signedForbidden
@@ -83,6 +84,7 @@ private final class MockTransport: LeaseTransport, @unchecked Sendable {
     var enrollEvicted: [String] = []
     var seatOverLimit: Bool = false
     var lastEnrolledLegacyInstanceId: String?
+    var lastRefreshCredential: String?
 
     init(signingKey: Curve25519.Signing.PrivateKey) {
         self.signingKey = signingKey
@@ -131,7 +133,20 @@ private final class MockTransport: LeaseTransport, @unchecked Sendable {
         deviceRef: String,
         nonce: String
     ) async throws -> LeaseResponse {
+        lastRefreshCredential = refreshCredential
         switch behavior {
+        case .rotatesButLeaseUnverifiable:
+            return LeaseResponse(
+                schema: 1,
+                lease: try mintLease(
+                    device: "another-device-entirely",
+                    iat: serverNow + 90_000,
+                    refreshAfter: serverNow + 176_400,
+                    exp: serverNow + 2_682_000
+                ),
+                refreshCredential: String(repeating: "D", count: 43),
+                evictedDevices: []
+            )
         case .ok:
             return LeaseResponse(
                 schema: 1,
@@ -544,6 +559,40 @@ struct AppSeatsVerifyCLI {
         try check(remaining.count == 1 && remaining[0].isCurrentDevice, "expected only current device remaining")
         print("PASS self_serve_device_list_and_deactivate")
 
-        print("AppSeatsVerify: 7/7 checks passed")
+        // 8. refresh_keeps_rotated_credential_when_lease_fails_verification
+        let rotKey = Curve25519.Signing.PrivateKey()
+        let rotTransport = MockTransport(signingKey: rotKey)
+        let rotClient = try LeaseClient(
+            config: LicenseClientConfig(
+                issuer: "https://licenses.example.test",
+                audience: "matchline",
+                productNamespace: "matchline",
+                trustedKeys: [TrustedKey(kid: rotTransport.kid, publicKey: rotKey.publicKey.rawRepresentation)],
+                knownEntitlements: ["pro"]
+            ),
+            store: InMemorySecretStore(),
+            transport: rotTransport,
+            deviceRefOverride: deviceA
+        )
+        _ = try await rotClient.enroll(licenseKey: "MATCH-1234", deviceLabel: "MacBook", now: rotTransport.serverNow)
+        rotTransport.behavior = .rotatesButLeaseUnverifiable
+        var sawVerificationError = false
+        do {
+            _ = try await rotClient.refresh(now: rotTransport.serverNow + 90_000)
+        } catch LeaseClientError.verification {
+            sawVerificationError = true
+        }
+        try check(sawVerificationError, "expected the unverifiable lease to be rejected")
+        let afterFailure = await rotClient.status(now: rotTransport.serverNow + 90_000, refreshOutcome: .retryableFailure)
+        try check(afterFailure.state != .revoked, "expected the old lease to stay in place")
+        rotTransport.behavior = .ok
+        _ = try await rotClient.refresh(now: rotTransport.serverNow + 90_000)
+        try check(
+            rotTransport.lastRefreshCredential == String(repeating: "D", count: 43),
+            "expected the next refresh to use the rotated credential"
+        )
+        print("PASS refresh_keeps_rotated_credential_when_lease_fails_verification")
+
+        print("AppSeatsVerify: 8/8 checks passed")
     }
 }
